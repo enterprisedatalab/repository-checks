@@ -1,0 +1,149 @@
+# Admin actions from GitHub (requirements AD1 to AD5): promote, withdraw, unwithdraw, quarantine,
+# unquarantine. Started by hand, and each run waits for the owner to approve the `admin`
+# environment. GitHub requires two factor for every member of the organisation, so the approval is
+# a person who signed in with a second factor. The repository app trusts only this workflow on main
+# in that environment for the admin role. The web interface on the admin host offers the same
+# actions behind Cloudflare Access, withdraw and quarantine on its destructive path, which asks for
+# MFA again at every login (decision D20, owner decision 107). This workflow stays beside it (owner
+# decision 70).
+#
+# Quarantine also acts on GitHub's side: the release is copied to the forensic R2 bucket
+# edl-quarantine and checked, then deleted on the mirror, so the bytes stop being downloadable from GitHub too. An immutable
+# release cannot lose single assets but can be deleted as a whole, and its tag can never be reused.
+name: admin
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: promote, withdraw, unwithdraw, quarantine or unquarantine
+        required: true
+        type: choice
+        options: [promote, withdraw, unwithdraw, quarantine, unquarantine]
+      artefact:
+        description: The artefact key, for example maven:org.example:a:1.0-0.edl.1
+        required: true
+        type: string
+      advisory:
+        description: Withdraw only. The advisory id.
+        type: string
+        default: ""
+      fixed_in:
+        description: Withdraw only. The version that fixes it.
+        type: string
+        default: ""
+      reason:
+        description: Quarantine only. Why.
+        type: string
+        default: ""
+      mirror:
+        description: Quarantine only. The mirror repository (owner/name) whose release is removed.
+        type: string
+        default: ""
+      release_tag:
+        description: >-
+          Quarantine only. The release that holds the artefact. Empty means edl/<version>. A part of
+          a split release is edl/<version>/part-<n> (decision B18).
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  REPOSITORY: https://maven.enterprisedatalabs.org
+  JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
+  JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
+
+jobs:
+  act:
+    runs-on: ubuntu-24.04
+    environment: admin
+    permissions:
+      id-token: write
+    steps:
+      - name: Install jq at an exact version, checked by SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/jq" "$JQ_URL"
+          echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/jq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Ask the repository
+        env:
+          ACTION: ${{ inputs.action }}
+          ARTEFACT: ${{ inputs.artefact }}
+          ADVISORY: ${{ inputs.advisory }}
+          FIXED_IN: ${{ inputs.fixed_in }}
+          REASON: ${{ inputs.reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          t=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
+          echo "::add-mask::$t"
+          body=$(jq -n --arg action "$ACTION" --arg artefact "$ARTEFACT" --arg advisory "$ADVISORY" \
+            --arg fixed_in "$FIXED_IN" --arg reason "$REASON" --arg approval "$RUN_URL" \
+            '{action: $action, artefact: $artefact, advisory: $advisory, fixed_in: $fixed_in, reason: $reason, approval: $approval}')
+          curl -fsS -X POST -H "Authorization: Bearer $t" -H "Content-Type: application/json" \
+            --data "$body" "$REPOSITORY/api/v1/actions" | tee result.json
+          echo "### $ACTION $ARTEFACT" >> "$GITHUB_STEP_SUMMARY"
+          cat result.json >> "$GITHUB_STEP_SUMMARY"
+
+  github-side:
+    # Quarantine only (W4, AD3): keep a checked forensic copy in the R2 bucket edl-quarantine (owner
+    # decision 119; an outside S3 bucket later), then remove the release from the mirror.
+    if: inputs.action == 'quarantine'
+    needs: act
+    runs-on: ubuntu-24.04
+    environment: admin
+    permissions: {}
+    steps:
+      - name: The mirror's name
+        id: mirror
+        env:
+          MIRROR: ${{ inputs.mirror }}
+        run: |
+          set -euo pipefail
+          [[ "$MIRROR" =~ ^${GITHUB_REPOSITORY_OWNER}/[A-Za-z0-9._-]+$ ]] || { echo "::error::mirror must be ${GITHUB_REPOSITORY_OWNER}/<name>"; exit 1; }
+          echo "name=${MIRROR#*/}" >> "$GITHUB_OUTPUT"
+      - name: A short lived token of the operations GitHub App, narrowed to that mirror
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.EDL_OPS_APP_ID }}
+          private-key: ${{ secrets.EDL_OPS_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.mirror.outputs.name }}
+      - name: Copy the release to the forensic bucket, check the copy, then delete it on the mirror
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MIRROR: ${{ inputs.mirror }}
+          ARTEFACT: ${{ inputs.artefact }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          # R2's S3 endpoint for buckets in the EU jurisdiction, and a key limited to this bucket.
+          R2_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_KEY_ID: ${{ secrets.R2_QUARANTINE_ACCESS_KEY_ID }}
+          R2_SECRET: ${{ secrets.R2_QUARANTINE_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          version="${ARTEFACT##*:}"
+          tag="${RELEASE_TAG:-edl/${version}}"
+          case "$tag" in "edl/${version}"|"edl/${version}/part-"[0-9]*) ;; *) echo "::error::$tag is not a release of $version"; exit 1 ;; esac
+          gh release download "$tag" --repo "$MIRROR" --dir copy
+          (cd copy && sha256sum ./* > ../SHA256SUMS)
+          prefix="q/$(date -u +%Y%m%dT%H%M%SZ)/${MIRROR#*/}/${tag#edl/}"
+          bucket="https://${R2_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-quarantine/${prefix}"
+          # The key goes to curl in a config read from a pipe, never on its command line. curl signs
+          # each request with AWS Signature Version 4 ("auto" is R2's region). UNVERIFIED by a run.
+          r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
+          for f in copy/* SHA256SUMS; do r2 --upload-file "$f" "$bucket/$(basename "$f")" > /dev/null; done
+          # Check the copy before the delete: every file is there with the same hash.
+          mkdir check
+          for f in copy/*; do r2 -o "check/$(basename "$f")" "$bucket/$(basename "$f")"; done
+          (cd check && sha256sum -c ../SHA256SUMS)
+          # The tag stays (protected by the tag ruleset), the release and its assets go.
+          gh release delete "$tag" --repo "$MIRROR" --yes
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://github.com/${MIRROR}/releases/tag/${tag}")
+          [ "$code" = "404" ] || { echo "::error::the release still answers $code"; exit 1; }
+          echo "Forensic copy: R2 bucket edl-quarantine, ${prefix}" >> "$GITHUB_STEP_SUMMARY"

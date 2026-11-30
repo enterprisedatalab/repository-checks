@@ -1,0 +1,85 @@
+# Daily export of the repository app's database (requirement DB4). D1 Time Travel already keeps 7
+# days on the Free plan. This copy is encrypted to the owner's backup key (a public key in this
+# environment's variables; the private half is kept offline) and stored in the R2 bucket
+# edl-repository-backups, in the EU (owner decision 119). It moves to an outside, non-Cloudflare S3
+# bucket once that exists, so that a backup does not share the account it backs up.
+#
+# No Node and no package here: Cloudflare's D1 export API through curl, and R2's S3 API through
+# curl's own AWS Signature Version 4 signing. The export blocks other database requests while it
+# runs, so it runs at a quiet hour. Every tool is pinned by version and SHA-256.
+name: backup
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+env:
+  JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
+  JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    environment: backup
+    permissions: {}
+    steps:
+      - name: Install jq at an exact version, checked by SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/jq" "$JQ_URL"
+          echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/jq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Export the database, encrypt it, store it in R2, read it back
+        env:
+          # All of these are environment secrets, so GitHub masks them in this public log.
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_D1_TOKEN }}
+          D1_ID: ${{ secrets.D1_DATABASE_ID }}
+          R2_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
+          R2_SECRET: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          BACKUP_KEY: ${{ vars.EDL_BACKUP_PGP_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$BACKUP_KEY" ] || { echo "::error::the variable EDL_BACKUP_PGP_PUBLIC_KEY is empty"; exit 1; }
+          # Credentials go to curl in a config read from a pipe, never on its command line.
+          cf() { curl -fsS -K <(printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN") -H "Content-Type: application/json" "$@"; }
+          r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
+          api="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${D1_ID}/export"
+
+          # Start the export, then poll with its bookmark until the dump is ready. Cloudflare cancels
+          # an export that is not polled. The download link lives one hour. Field names from the API
+          # reference, read 2026-11-30; where the link sits is read both ways (UNVERIFIED by a run).
+          r=$(cf --data '{"output_format":"polling"}' "$api")
+          bookmark=$(jq -r '.result.at_bookmark // empty' <<<"$r")
+          [ -n "$bookmark" ] || { echo "::error::the export did not start: $(jq -c '.errors' <<<"$r")"; exit 1; }
+          for _ in $(seq 1 120); do
+            status=$(jq -r '.result.status // empty' <<<"$r")
+            [ "$status" = complete ] && break
+            [ "$status" = error ] && { echo "::error::the export failed: $(jq -r '.result.error // "no detail"' <<<"$r")"; exit 1; }
+            sleep 5
+            r=$(cf --data "$(jq -n --arg b "$bookmark" '{output_format: "polling", current_bookmark: $b}')" "$api")
+          done
+          url=$(jq -r '.result.result.signed_url // .result.signed_url // empty' <<<"$r")
+          [ -n "$url" ] || { echo "::error::the export did not finish in 10 minutes"; exit 1; }
+          echo "::add-mask::$url"
+          curl -fsS -o d1.sql "$url"
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s\n' "$BACKUP_KEY" | gpg --batch --quiet --import
+          fpr=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr:/ {print $10; exit}')
+          gpg --batch --quiet --trust-model always --encrypt --recipient "$fpr" --output d1.sql.gpg d1.sql
+          shred -u d1.sql
+
+          key="d1/$(date -u +%Y-%m-%d)/d1.sql.gpg"
+          object="https://${CF_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-repository-backups/${key}"
+          r2 --upload-file d1.sql.gpg "$object" > /dev/null
+          # Read the stored copy back and compare it byte for byte.
+          r2 -o check.gpg "$object"
+          cmp d1.sql.gpg check.gpg
+          echo "Stored and checked: edl-repository-backups ${key}, $(stat -c %s d1.sql.gpg) bytes" >> "$GITHUB_STEP_SUMMARY"
