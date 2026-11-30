@@ -17,6 +17,10 @@ on:
 permissions: {}
 
 env:
+  # The owner's backup key, pinned here: the export is encrypted to this fingerprint only, never to
+  # whatever key a variable holds (review finding 22 of 2026-11-30). Filled in when the key is made
+  # (README setup step 18); until then the job refuses to run.
+  BACKUP_FPR: SET_WHEN_THE_BACKUP_KEY_IS_MADE
   JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
   JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
 
@@ -46,6 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$BACKUP_KEY" ] || { echo "::error::the variable EDL_BACKUP_PGP_PUBLIC_KEY is empty"; exit 1; }
+          [[ "$BACKUP_FPR" =~ ^[0-9A-F]{40}$ ]] || { echo "::error::BACKUP_FPR in this workflow is not set to the backup key's fingerprint"; exit 1; }
           # Credentials go to curl in a config read from a pipe, never on its command line.
           cf() { curl -fsS -K <(printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN") -H "Content-Type: application/json" "$@"; }
           r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
@@ -72,8 +77,9 @@ jobs:
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           install -d -m 700 "$GNUPGHOME"
           printf '%s\n' "$BACKUP_KEY" | gpg --batch --quiet --import
-          fpr=$(gpg --batch --with-colons --list-keys | awk -F: '/^fpr:/ {print $10; exit}')
-          gpg --batch --quiet --trust-model always --encrypt --recipient "$fpr" --output d1.sql.gpg d1.sql
+          gpg --batch --with-colons --list-keys "$BACKUP_FPR" | grep -q "^fpr:.*:${BACKUP_FPR}:" || {
+            echo "::error::the variable does not hold the pinned backup key $BACKUP_FPR"; exit 1; }
+          gpg --batch --quiet --trust-model always --encrypt --recipient "$BACKUP_FPR" --output d1.sql.gpg d1.sql
           shred -u d1.sql
 
           key="d1/$(date -u +%Y-%m-%d)/d1.sql.gpg"
