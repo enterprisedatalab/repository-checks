@@ -36,16 +36,13 @@ on:
         description: Quarantine only. Why.
         type: string
         default: ""
-      mirror:
-        description: Quarantine only. The mirror repository (owner/name) whose release is removed.
-        type: string
-        default: ""
-      release_tag:
+      whole_release:
         description: >-
-          Quarantine only. The release that holds the artefact. Empty means edl/<version>. A part of
-          a split release is edl/<version>/part-<n> (decision B18).
-        type: string
-        default: ""
+          Quarantine only. Tick it when the repository's answer lists other artefacts in the same
+          release: all of them leave GitHub with it. Without it such a quarantine stops after the
+          repository already refuses the artefact, and lists them.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -60,6 +57,8 @@ jobs:
     environment: admin
     permissions:
       id-token: write
+    outputs:
+      answer: ${{ steps.ask.outputs.answer }}
     steps:
       - name: Install jq at an exact version, checked by SHA-256
         run: |
@@ -70,6 +69,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/jq"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Ask the repository
+        id: ask
         env:
           ACTION: ${{ inputs.action }}
           ARTEFACT: ${{ inputs.artefact }}
@@ -89,61 +89,77 @@ jobs:
             --data "$body" "$REPOSITORY/api/v1/actions" | tee result.json
           echo "### $ACTION $ARTEFACT" >> "$GITHUB_STEP_SUMMARY"
           cat result.json >> "$GITHUB_STEP_SUMMARY"
+          # The GitHub half of a quarantine takes the releases from this answer, never from input.
+          echo "answer=$(jq -c . result.json)" >> "$GITHUB_OUTPUT"
 
   github-side:
-    # Quarantine only (W4, AD3): keep a checked forensic copy in the R2 bucket edl-quarantine (owner
-    # decision 119; an outside S3 bucket later), then remove the release from the mirror.
+    # Quarantine only (W4, AD3): for each release the repository's answer names (review finding 11),
+    # keep a checked forensic copy in the R2 bucket edl-quarantine (owner decision 119; an outside
+    # S3 bucket later), then remove the release from its mirror.
     if: inputs.action == 'quarantine'
     needs: act
     runs-on: ubuntu-24.04
     environment: admin
     permissions: {}
     steps:
-      - name: The mirror's name
-        id: mirror
+      - name: The releases to remove, from the repository's answer
+        id: plan
         env:
-          MIRROR: ${{ inputs.mirror }}
+          ANSWER: ${{ needs.act.outputs.answer }}
+          WHOLE: ${{ inputs.whole_release }}
         run: |
           set -euo pipefail
-          [[ "$MIRROR" =~ ^${GITHUB_REPOSITORY_OWNER}/[A-Za-z0-9._-]+$ ]] || { echo "::error::mirror must be ${GITHUB_REPOSITORY_OWNER}/<name>"; exit 1; }
-          echo "name=${MIRROR#*/}" >> "$GITHUB_OUTPUT"
-      - name: A short lived token of the operations GitHub App, narrowed to that mirror
+          printf '%s' "$ANSWER" > answer.json
+          n=$(jq '.releases | length' answer.json)
+          [ "$n" -gt 0 ] || { echo "::error::the repository named no release for this artefact"; exit 1; }
+          others=$(jq -r '.other_artefacts | join(", ")' answer.json)
+          if [ -n "$others" ] && [ "$WHOLE" != true ]; then
+            echo "::error::the release also holds: ${others}. The repository already refuses this artefact. Run again with whole_release ticked to remove the release from GitHub."
+            exit 1
+          fi
+          # Every release must be ours, an edl/ tag of a repository of this organisation.
+          jq -e --arg o "$GITHUB_REPOSITORY_OWNER/" '[.releases[] | (.gh_repo | startswith($o)) and (.gh_tag | startswith("edl/"))] | all' answer.json > /dev/null ||
+            { echo "::error::a release in the answer is not an edl/ release of $GITHUB_REPOSITORY_OWNER"; exit 1; }
+          echo "repos=$(jq -r --arg o "$GITHUB_REPOSITORY_OWNER/" '[.releases[].gh_repo | ltrimstr($o)] | unique | join(",")' answer.json)" >> "$GITHUB_OUTPUT"
+          echo "releases=$(jq -c '.releases' answer.json)" >> "$GITHUB_OUTPUT"
+      - name: A short lived token of the operations GitHub App, narrowed to those mirrors
         id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ vars.EDL_OPS_APP_ID }}
           private-key: ${{ secrets.EDL_OPS_APP_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.mirror.outputs.name }}
-      - name: Copy the release to the forensic bucket, check the copy, then delete it on the mirror
+          repositories: ${{ steps.plan.outputs.repos }}
+      - name: Copy each release to the forensic bucket, check the copy, then delete it on the mirror
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          MIRROR: ${{ inputs.mirror }}
-          ARTEFACT: ${{ inputs.artefact }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASES: ${{ steps.plan.outputs.releases }}
           # R2's S3 endpoint for buckets in the EU jurisdiction, and a key limited to this bucket.
           R2_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_KEY_ID: ${{ secrets.R2_QUARANTINE_ACCESS_KEY_ID }}
           R2_SECRET: ${{ secrets.R2_QUARANTINE_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          version="${ARTEFACT##*:}"
-          tag="${RELEASE_TAG:-edl/${version}}"
-          case "$tag" in "edl/${version}"|"edl/${version}/part-"[0-9]*) ;; *) echo "::error::$tag is not a release of $version"; exit 1 ;; esac
-          gh release download "$tag" --repo "$MIRROR" --dir copy
-          (cd copy && sha256sum ./* > ../SHA256SUMS)
-          prefix="q/$(date -u +%Y%m%dT%H%M%SZ)/${MIRROR#*/}/${tag#edl/}"
-          bucket="https://${R2_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-quarantine/${prefix}"
           # The key goes to curl in a config read from a pipe, never on its command line. curl signs
           # each request with AWS Signature Version 4 ("auto" is R2's region). UNVERIFIED by a run.
           r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
-          for f in copy/* SHA256SUMS; do r2 --upload-file "$f" "$bucket/$(basename "$f")" > /dev/null; done
-          # Check the copy before the delete: every file is there with the same hash.
-          mkdir check
-          for f in copy/*; do r2 -o "check/$(basename "$f")" "$bucket/$(basename "$f")"; done
-          (cd check && sha256sum -c ../SHA256SUMS)
-          # The tag stays (protected by the tag ruleset), the release and its assets go.
-          gh release delete "$tag" --repo "$MIRROR" --yes
-          code=$(curl -s -o /dev/null -w '%{http_code}' "https://github.com/${MIRROR}/releases/tag/${tag}")
-          [ "$code" = "404" ] || { echo "::error::the release still answers $code"; exit 1; }
-          echo "Forensic copy: R2 bucket edl-quarantine, ${prefix}" >> "$GITHUB_STEP_SUMMARY"
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          while IFS=$'\t' read -r repo tag; do
+            work=$(mktemp -d)
+            gh release download "$tag" --repo "$repo" --dir "$work/copy"
+            (cd "$work/copy" && sha256sum ./* > "$work/SHA256SUMS")
+            prefix="q/${stamp}/${repo#*/}/${tag#edl/}"
+            bucket="https://${R2_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-quarantine"
+            for f in "$work"/copy/*; do r2 --upload-file "$f" "$bucket/$prefix/$(basename "$f")" > /dev/null; done
+            # The checksum list sits beside the folder, so no asset of the release can collide with it.
+            r2 --upload-file "$work/SHA256SUMS" "$bucket/$prefix.SHA256SUMS" > /dev/null
+            # Check the copy before the delete: every file is there with the same hash.
+            mkdir "$work/check"
+            for f in "$work"/copy/*; do r2 -o "$work/check/$(basename "$f")" "$bucket/$prefix/$(basename "$f")"; done
+            (cd "$work/check" && sha256sum -c "$work/SHA256SUMS")
+            # The tag stays (protected by the tag ruleset), the release and its assets go.
+            gh release delete "$tag" --repo "$repo" --yes
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://github.com/${repo}/releases/tag/${tag}")
+            [ "$code" = "404" ] || { echo "::error::$repo $tag still answers $code"; exit 1; }
+            echo "Forensic copy of $repo $tag: R2 bucket edl-quarantine, ${prefix}/" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.[] | [.gh_repo, .gh_tag] | @tsv' <<< "$RELEASES")
