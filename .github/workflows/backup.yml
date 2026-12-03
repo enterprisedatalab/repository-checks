@@ -1,11 +1,11 @@
 # Daily export of the repository app's database (requirement DB4). D1 Time Travel already keeps 7
 # days on the Free plan. This copy is encrypted to the owner's backup key (a public key in this
-# environment's variables; the private half is kept offline) and stored in the R2 bucket
-# edl-repository-backups, in the EU (owner decision 119). It moves to an outside, non-Cloudflare S3
-# bucket once that exists, so that a backup does not share the account it backs up.
+# environment's variables; the private half is kept offline) and stored in a private S3 compatible
+# bucket in the EU outside Cloudflare, so that a backup does not share the account it backs up. The
+# bucket keeps each copy locked for 30 days and deletes it after 90.
 #
-# No Node and no package here: Cloudflare's D1 export API through curl, and R2's S3 API through
-# curl's own AWS Signature Version 4 signing. The export blocks other database requests while it
+# No Node and no package here: Cloudflare's D1 export API through curl, and the bucket's S3 API
+# through curl's own AWS Signature Version 4 signing. The export blocks other database requests while it
 # runs, so it runs at a quiet hour. Every tool is pinned by version and SHA-256.
 name: backup
 
@@ -38,22 +38,28 @@ jobs:
           echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bin/jq"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Export the database, encrypt it, store it in R2, read it back
+      - name: Export the database, encrypt it, store it in the bucket, read it back
         env:
-          # All of these are environment secrets, so GitHub masks them in this public log.
+          # The secrets are environment secrets, so GitHub masks them in this public log. The key is
+          # limited to the backup bucket. Endpoint, region and bucket are environment variables.
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_D1_TOKEN }}
           D1_ID: ${{ secrets.D1_DATABASE_ID }}
-          R2_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
-          R2_SECRET: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          S3_KEY_ID: ${{ secrets.BACKUP_S3_KEY_ID }}
+          S3_SECRET: ${{ secrets.BACKUP_S3_SECRET }}
+          S3_ENDPOINT: ${{ vars.BACKUP_S3_ENDPOINT }}
+          S3_REGION: ${{ vars.BACKUP_S3_REGION }}
+          S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
           BACKUP_KEY: ${{ vars.EDL_BACKUP_PGP_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           [ -n "$BACKUP_KEY" ] || { echo "::error::the variable EDL_BACKUP_PGP_PUBLIC_KEY is empty"; exit 1; }
           [[ "$BACKUP_FPR" =~ ^[0-9A-F]{40}$ ]] || { echo "::error::BACKUP_FPR in this workflow is not set to the backup key's fingerprint"; exit 1; }
+          [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9.-]+$ && "$S3_REGION" =~ ^[a-z0-9-]+$ && "$S3_BUCKET" =~ ^[a-z0-9.-]+$ ]] || {
+            echo "::error::set the variables BACKUP_S3_ENDPOINT, BACKUP_S3_REGION and BACKUP_S3_BUCKET of the backup environment"; exit 1; }
           # Credentials go to curl in a config read from a pipe, never on its command line.
           cf() { curl -fsS -K <(printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN") -H "Content-Type: application/json" "$@"; }
-          r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
+          s3() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$S3_KEY_ID" "$S3_SECRET") --aws-sigv4 "aws:amz:${S3_REGION}:s3" "$@"; }
           api="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${D1_ID}/export"
 
           # Start the export, then poll with its bookmark until the dump is ready. Cloudflare cancels
@@ -83,9 +89,14 @@ jobs:
           shred -u d1.sql
 
           key="d1/$(date -u +%Y-%m-%d)/d1.sql.gpg"
-          object="https://${CF_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-repository-backups/${key}"
-          r2 --upload-file d1.sql.gpg "$object" > /dev/null
+          # Path style. A bucket with object lock needs Content-MD5 on every write. The payload hash
+          # is sent so curl signs it (UNVERIFIED by a run against this provider).
+          object="${S3_ENDPOINT}/${S3_BUCKET}/${key}"
+          s3 --upload-file d1.sql.gpg \
+            -H "Content-MD5: $(openssl dgst -md5 -binary d1.sql.gpg | openssl base64 -A)" \
+            -H "x-amz-content-sha256: $(sha256sum d1.sql.gpg | cut -d' ' -f1)" \
+            "$object" > /dev/null
           # Read the stored copy back and compare it byte for byte.
-          r2 -o check.gpg "$object"
+          s3 -o check.gpg "$object"
           cmp d1.sql.gpg check.gpg
-          echo "Stored and checked: edl-repository-backups ${key}, $(stat -c %s d1.sql.gpg) bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "Stored and checked: ${key}, $(stat -c %s d1.sql.gpg) bytes" >> "$GITHUB_STEP_SUMMARY"

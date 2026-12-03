@@ -1,15 +1,23 @@
 # Admin actions from GitHub (requirements AD1 to AD5): promote, withdraw, unwithdraw, quarantine,
 # unquarantine. Started by hand, and each run waits for the owner to approve the `admin`
-# environment. GitHub requires two factor for every member of the organisation, so the approval is
-# a person who signed in with a second factor. The repository app trusts only this workflow on main
-# in that environment for the admin role. The web interface on the admin host offers the same
-# actions behind Cloudflare Access, withdraw and quarantine on its destructive path, which asks for
-# MFA again at every login (decision D20, owner decision 107). This workflow stays beside it (owner
-# decision 70).
+# environment (`admin-dev` for the dev repository). GitHub requires two factor for every member of
+# the organisation, so the approval is a person who signed in with a second factor. The repository
+# app trusts only this workflow on main in that environment for the admin role. The web interface
+# on the admin host will offer the same actions behind Cloudflare Access (decision D20, owner
+# decision 107); this workflow stays beside it (owner decision 70).
 #
-# Quarantine also acts on GitHub's side: the release is copied to the forensic R2 bucket
-# edl-quarantine and checked, then deleted on the mirror, so the bytes stop being downloadable from GitHub too. An immutable
-# release cannot lose single assets but can be deleted as a whole, and its tag can never be reused.
+# The repository keeps released files in a private store under their real paths (owner decisions
+# 128 and 130): `staging`, where releases upload and the verifier checks them, and `artefacts`, what
+# is served. The repository app can only read `artefacts`; this job is the only writer, with a key
+# of this environment that reads staging and writes artefacts:
+# - promote: copies a verified release's files (its manifest in staging lists them) into
+#   artefacts, never over a path that holds other bytes, then records the promotion and writes the
+#   maven-metadata.xml the repository answers, with its four checksum files.
+# - withdraw, unwithdraw: record it, write the new maven-metadata.xml.
+# - quarantine: record it, then hide every file of the version's folder (a delete marker; the
+#   locked versions stay as evidence and nobody can read them). unquarantine removes the markers.
+# Requests to the store are signed by curl (AWS Signature Version 4, path style). UNVERIFIED against
+# the store until the first dev key: the copy header, the listings, the delete markers.
 name: admin
 
 on:
@@ -20,10 +28,14 @@ on:
         required: true
         type: choice
         options: [promote, withdraw, unwithdraw, quarantine, unquarantine]
-      artefact:
-        description: The artefact key, for example maven:org.example:a:1.0-0.edl.1
-        required: true
+      release:
+        description: Promote only. The release, owner/mirror@tag, for example Enterprisedatalab/semver4j@edl/3.1.0-0.edl.1
         type: string
+        default: ""
+      artefact:
+        description: The others. The artefact key, for example maven:org.example:a:1.0-0.edl.1
+        type: string
+        default: ""
       advisory:
         description: Withdraw only. The advisory id.
         type: string
@@ -36,29 +48,29 @@ on:
         description: Quarantine only. Why.
         type: string
         default: ""
-      whole_release:
-        description: >-
-          Quarantine only. Tick it when the repository's answer lists other artefacts in the same
-          release: all of them leave GitHub with it. Without it such a quarantine stops after the
-          repository already refuses the artefact, and lists them.
-        type: boolean
-        default: false
+      target:
+        description: production or dev
+        type: choice
+        options: [production, dev]
+        default: production
 
 permissions: {}
 
+concurrency:
+  group: admin-${{ inputs.target }}
+  cancel-in-progress: false
+
 env:
-  REPOSITORY: https://maven.enterprisedatalabs.org
+  REPOSITORY: ${{ inputs.target == 'dev' && 'https://maven.enterprisedatalabs.dev' || 'https://maven.enterprisedatalabs.org' }}
   JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
   JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
 
 jobs:
   act:
     runs-on: ubuntu-24.04
-    environment: admin
+    environment: ${{ inputs.target == 'dev' && 'admin-dev' || 'admin' }}
     permissions:
       id-token: write
-    outputs:
-      answer: ${{ steps.ask.outputs.answer }}
     steps:
       - name: Install jq at an exact version, checked by SHA-256
         run: |
@@ -68,98 +80,152 @@ jobs:
           echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bin/jq"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Ask the repository
-        id: ask
+      - name: Act, in the repository and in the store
         env:
           ACTION: ${{ inputs.action }}
+          RELEASE: ${{ inputs.release }}
           ARTEFACT: ${{ inputs.artefact }}
           ADVISORY: ${{ inputs.advisory }}
           FIXED_IN: ${{ inputs.fixed_in }}
           REASON: ${{ inputs.reason }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Environment secrets, so GitHub masks them in this public log: a key that reads staging
+          # and writes artefacts, nothing else. Endpoint, region and bucket names are variables.
+          S3_KEY_ID: ${{ secrets.STORE_KEY_ID }}
+          S3_SECRET: ${{ secrets.STORE_SECRET }}
+          S3_ENDPOINT: ${{ vars.STORE_ENDPOINT }}
+          S3_REGION: ${{ vars.STORE_REGION }}
+          STAGING: ${{ vars.STAGING_BUCKET }}
+          ARTEFACTS: ${{ vars.ARTEFACTS_BUCKET }}
         run: |
           set -euo pipefail
-          t=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
-          echo "::add-mask::$t"
-          body=$(jq -n --arg action "$ACTION" --arg artefact "$ARTEFACT" --arg advisory "$ADVISORY" \
-            --arg fixed_in "$FIXED_IN" --arg reason "$REASON" --arg approval "$RUN_URL" \
-            '{action: $action, artefact: $artefact, advisory: $advisory, fixed_in: $fixed_in, reason: $reason, approval: $approval}')
-          curl -fsS -X POST -H "Authorization: Bearer $t" -H "Content-Type: application/json" \
-            --data "$body" "$REPOSITORY/api/v1/actions" | tee result.json
-          echo "### $ACTION $ARTEFACT" >> "$GITHUB_STEP_SUMMARY"
-          cat result.json >> "$GITHUB_STEP_SUMMARY"
-          # The GitHub half of a quarantine takes the releases from this answer, never from input.
-          echo "answer=$(jq -c . result.json)" >> "$GITHUB_OUTPUT"
+          [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9.-]+$ && "$S3_REGION" =~ ^[a-z0-9-]+$ && "$STAGING" =~ ^[a-z0-9.-]+$ && "$ARTEFACTS" =~ ^[a-z0-9.-]+$ ]] || {
+            echo "::error::set the variables STORE_ENDPOINT, STORE_REGION, STAGING_BUCKET and ARTEFACTS_BUCKET of this environment"; exit 1; }
+          # GitHub's OIDC token lives minutes: a new one for each call, masked, never printed.
+          fresh_token() {
+            OIDC=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
+            echo "::add-mask::$OIDC"
+          }
+          # The store. Credentials go to curl in a config read from a pipe, never on its command line.
+          s3() { curl -sS -K <(printf 'user = "%s:%s"\n' "$S3_KEY_ID" "$S3_SECRET") --aws-sigv4 "aws:amz:${S3_REGION}:s3" "$@"; }
+          obj() { printf '%s/%s/%s' "$S3_ENDPOINT" "$1" "$2"; }
+          # A write to the locked artefacts bucket carries Content-MD5 and its payload hash.
+          put_file() {
+            local code
+            code=$(s3 -o /dev/null -w '%{http_code}' --upload-file "$2" \
+              -H "Content-MD5: $(openssl dgst -md5 -binary "$2" | openssl base64 -A)" \
+              -H "x-amz-content-sha256: $(sha256sum "$2" | cut -d' ' -f1)" "$(obj "$ARTEFACTS" "$1")")
+            [ "$code" = 200 ] || { echo "::error::writing $1 answered HTTP $code"; exit 1; }
+          }
+          # The repository's answer to an action: 200 done, 409 nothing changed (a rerun); both carry
+          # what to write. Anything else stops the job.
+          act() {
+            local code
+            fresh_token
+            code=$(curl -sS -o answer.json -w '%{http_code}' -X POST -H "Authorization: Bearer $OIDC" \
+              -H "Content-Type: application/json" --data "$1" "$REPOSITORY/api/v1/actions")
+            { echo "### $ACTION: HTTP $code"; echo '```'; jq -c 'del(.metadata)' answer.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            [ "$code" = 200 ] || [ "$code" = 409 ] || { echo "::error::the repository refused, see the job summary"; exit 1; }
+          }
+          # Every maven-metadata.xml the answer holds, with its four checksum files.
+          write_metadata() {
+            local path
+            while IFS= read -r path; do
+              jq -j --arg p "$path" '.metadata[] | select(.path == $p) | .body' answer.json > meta.xml
+              put_file "${path#/}" meta.xml
+              for a in md5 sha1 sha256 sha512; do
+                "${a}sum" meta.xml | cut -d' ' -f1 | tr -d '\n' > "meta.$a"
+                put_file "${path#/}.$a" "meta.$a"
+              done
+              echo "- wrote $path" >> "$GITHUB_STEP_SUMMARY"
+            done < <(jq -r '.metadata[]?.path' answer.json)
+          }
+          # The keys of a folder of the artefacts bucket (ListObjectsV2, every page).
+          keys_of() {
+            local token="" page
+            while :; do
+              page=$(s3 -f -G --data-urlencode "list-type=2" --data-urlencode "prefix=$1" \
+                ${token:+--data-urlencode "continuation-token=$token"} "$S3_ENDPOINT/$ARTEFACTS")
+              python3 -I -c 'import sys, xml.etree.ElementTree as E
+          for k in E.fromstring(sys.stdin.read()).iter():
+              if k.tag.split("}")[-1] == "Key": print(k.text)' <<< "$page"
+              token=$(python3 -I -c 'import sys, xml.etree.ElementTree as E
+          t = [k.text for k in E.fromstring(sys.stdin.read()).iter() if k.tag.split("}")[-1] == "NextContinuationToken"]
+          print(t[0] if t else "")' <<< "$page")
+              [ -n "$token" ] || break
+            done
+          }
 
-  github-side:
-    # Quarantine only (W4, AD3): for each release the repository's answer names (review finding 11),
-    # keep a checked forensic copy in the R2 bucket edl-quarantine (owner decision 119; an outside
-    # S3 bucket later), then remove the release from its mirror.
-    if: inputs.action == 'quarantine'
-    needs: act
-    runs-on: ubuntu-24.04
-    environment: admin
-    permissions: {}
-    steps:
-      - name: The releases to remove, from the repository's answer
-        id: plan
-        env:
-          ANSWER: ${{ needs.act.outputs.answer }}
-          WHOLE: ${{ inputs.whole_release }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$ANSWER" > answer.json
-          n=$(jq '.releases | length' answer.json)
-          [ "$n" -gt 0 ] || { echo "::error::the repository named no release for this artefact"; exit 1; }
-          others=$(jq -r '.other_artefacts | join(", ")' answer.json)
-          if [ -n "$others" ] && [ "$WHOLE" != true ]; then
-            echo "::error::the release also holds: ${others}. The repository already refuses this artefact. Run again with whole_release ticked to remove the release from GitHub."
-            exit 1
-          fi
-          # Every release must be ours, an edl/ tag of a repository of this organisation.
-          jq -e --arg o "$GITHUB_REPOSITORY_OWNER/" '[.releases[] | (.gh_repo | startswith($o)) and (.gh_tag | startswith("edl/"))] | all' answer.json > /dev/null ||
-            { echo "::error::a release in the answer is not an edl/ release of $GITHUB_REPOSITORY_OWNER"; exit 1; }
-          echo "repos=$(jq -r --arg o "$GITHUB_REPOSITORY_OWNER/" '[.releases[].gh_repo | ltrimstr($o)] | unique | join(",")' answer.json)" >> "$GITHUB_OUTPUT"
-          echo "releases=$(jq -c '.releases' answer.json)" >> "$GITHUB_OUTPUT"
-      - name: A short lived token of the operations GitHub App, narrowed to those mirrors
-        id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.EDL_OPS_APP_ID }}
-          private-key: ${{ secrets.EDL_OPS_APP_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.plan.outputs.repos }}
-      - name: Copy each release to the forensic bucket, check the copy, then delete it on the mirror
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          RELEASES: ${{ steps.plan.outputs.releases }}
-          # R2's S3 endpoint for buckets in the EU jurisdiction, and a key limited to this bucket.
-          R2_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          R2_KEY_ID: ${{ secrets.R2_QUARANTINE_ACCESS_KEY_ID }}
-          R2_SECRET: ${{ secrets.R2_QUARANTINE_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          # The key goes to curl in a config read from a pipe, never on its command line. curl signs
-          # each request with AWS Signature Version 4 ("auto" is R2's region). UNVERIFIED by a run.
-          r2() { curl -fsS -K <(printf 'user = "%s:%s"\n' "$R2_KEY_ID" "$R2_SECRET") --aws-sigv4 "aws:amz:auto:s3" "$@"; }
-          stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          while IFS=$'\t' read -r repo tag; do
-            work=$(mktemp -d)
-            gh release download "$tag" --repo "$repo" --dir "$work/copy"
-            (cd "$work/copy" && sha256sum ./* > "$work/SHA256SUMS")
-            prefix="q/${stamp}/${repo#*/}/${tag#edl/}"
-            bucket="https://${R2_ACCOUNT}.eu.r2.cloudflarestorage.com/edl-quarantine"
-            for f in "$work"/copy/*; do r2 --upload-file "$f" "$bucket/$prefix/$(basename "$f")" > /dev/null; done
-            # The checksum list sits beside the folder, so no asset of the release can collide with it.
-            r2 --upload-file "$work/SHA256SUMS" "$bucket/$prefix.SHA256SUMS" > /dev/null
-            # Check the copy before the delete: every file is there with the same hash.
-            mkdir "$work/check"
-            for f in "$work"/copy/*; do r2 -o "$work/check/$(basename "$f")" "$bucket/$prefix/$(basename "$f")"; done
-            (cd "$work/check" && sha256sum -c "$work/SHA256SUMS")
-            # The tag stays (protected by the tag ruleset), the release and its assets go.
-            gh release delete "$tag" --repo "$repo" --yes
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://github.com/${repo}/releases/tag/${tag}")
-            [ "$code" = "404" ] || { echo "::error::$repo $tag still answers $code"; exit 1; }
-            echo "Forensic copy of $repo $tag: R2 bucket edl-quarantine, ${prefix}/" >> "$GITHUB_STEP_SUMMARY"
-          done < <(jq -r '.[] | [.gh_repo, .gh_tag] | @tsv' <<< "$RELEASES")
+          case "$ACTION" in
+            promote)
+              [[ "$RELEASE" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+@edl/[A-Za-z0-9._+/-]+$ ]] || { echo "::error::release must be owner/mirror@edl/<version>"; exit 1; }
+              repo=${RELEASE%%@*}
+              tag=${RELEASE#*@}
+              fresh_token
+              curl -fsS -G -H "Authorization: Bearer $OIDC" --data-urlencode "repository=$repo" --data-urlencode "tag=$tag" \
+                "$REPOSITORY/api/v1/release" > release.json
+              jq -e '(.states | length) > 0 and all(.states[]; .state == "verified")' release.json > /dev/null || {
+                echo "::error::$RELEASE is not verified: $(jq -c .states release.json)"; exit 1; }
+              upload=$(jq -r .upload_id release.json)
+              code=$(s3 -o manifest.json -w '%{http_code}' "$(obj "$STAGING" "$(jq -r .manifest release.json)")")
+              [ "$code" = 200 ] || { echo "::error::the release's manifest answered HTTP $code"; exit 1; }
+              copied=0
+              while IFS= read -r path; do
+                key=${path#/}
+                # Never over other bytes: a path already there is skipped only when it holds the same
+                # object as staging (same ETag and length: a rerun after a failure).
+                code=$(s3 -o /dev/null -D target.h -w '%{http_code}' -I "$(obj "$ARTEFACTS" "$key")")
+                if [ "$code" = 200 ]; then
+                  s3 -f -o /dev/null -D source.h -I "$(obj "$STAGING" "$upload/$key")"
+                  t=$(grep -i -E '^(etag|content-length):' target.h | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort)
+                  s=$(grep -i -E '^(etag|content-length):' source.h | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort)
+                  [ "$t" = "$s" ] || { echo "::error::$path is already in the served store with other bytes"; exit 1; }
+                  continue
+                fi
+                [ "$code" = 404 ] || { echo "::error::looking for $path answered HTTP $code"; exit 1; }
+                code=$(s3 -o copy.xml -w '%{http_code}' -X PUT -H "x-amz-copy-source: /$STAGING/$upload/$key" "$(obj "$ARTEFACTS" "$key")")
+                if [ "$code" != 200 ] || ! grep -q CopyObjectResult copy.xml; then echo "::error::copying $path answered HTTP $code"; exit 1; fi
+                copied=$((copied + 1))
+              done < <(jq -r '.files[].path' manifest.json)
+              echo "Copied $copied file(s) of $RELEASE into the served store." >> "$GITHUB_STEP_SUMMARY"
+              act "$(jq -n --arg r "$repo" --arg t "$tag" --arg a "$RUN_URL" '{action: "promote", repository: $r, tag: $t, approval: $a}')"
+              write_metadata ;;
+            withdraw|unwithdraw)
+              act "$(jq -n --arg action "$ACTION" --arg artefact "$ARTEFACT" --arg advisory "$ADVISORY" --arg fixed_in "$FIXED_IN" \
+                '{action: $action, artefact: $artefact, advisory: $advisory, fixed_in: $fixed_in}')"
+              write_metadata ;;
+            quarantine)
+              act "$(jq -n --arg artefact "$ARTEFACT" --arg reason "$REASON" '{action: "quarantine", artefact: $artefact, reason: $reason}')"
+              folder=$(jq -r '.folder // empty' answer.json)
+              [ -n "$folder" ] || { echo "::error::the repository named no folder"; exit 1; }
+              hidden=0
+              # A delete without a version id adds a delete marker on a bucket with versioning: the
+              # file answers 404, the locked version stays.
+              while IFS= read -r key; do
+                code=$(s3 -o /dev/null -w '%{http_code}' -X DELETE "$(obj "$ARTEFACTS" "$key")")
+                [ "$code" = 204 ] || [ "$code" = 200 ] || { echo "::error::hiding $key answered HTTP $code"; exit 1; }
+                hidden=$((hidden + 1))
+              done < <(keys_of "${folder#/}")
+              echo "Hid $hidden file(s) of $folder." >> "$GITHUB_STEP_SUMMARY"
+              write_metadata ;;
+            unquarantine)
+              act "$(jq -n --arg artefact "$ARTEFACT" '{action: "unquarantine", artefact: $artefact}')"
+              folder=$(jq -r '.folder // empty' answer.json)
+              [ -n "$folder" ] || { echo "::error::the repository named no folder"; exit 1; }
+              # The latest delete markers of the folder (ListObjectVersions), removed by version id.
+              s3 -f -G --data-urlencode "versions" --data-urlencode "prefix=${folder#/}" "$S3_ENDPOINT/$ARTEFACTS" > versions.xml
+              shown=0
+              while IFS=$'\t' read -r key version; do
+                code=$(s3 -o /dev/null -w '%{http_code}' -G -X DELETE --data-urlencode "versionId=$version" "$(obj "$ARTEFACTS" "$key")")
+                [ "$code" = 204 ] || [ "$code" = 200 ] || { echo "::error::showing $key answered HTTP $code"; exit 1; }
+                shown=$((shown + 1))
+              done < <(python3 -I -c 'import sys, xml.etree.ElementTree as E
+          n = lambda e: e.tag.split("}")[-1]
+          for m in E.parse(sys.argv[1]).getroot():
+              if n(m) == "DeleteMarker":
+                  f = {n(c): c.text for c in m}
+                  if f.get("IsLatest") == "true": print(f["Key"] + "\t" + f["VersionId"])' versions.xml)
+              echo "Showed $shown file(s) of $folder again." >> "$GITHUB_STEP_SUMMARY"
+              write_metadata ;;
+          esac
